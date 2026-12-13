@@ -6,6 +6,8 @@ import android.os.Bundle
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -18,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.Collections
 
 class MainActivity : AppCompatActivity() {
 
@@ -28,6 +31,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var webView: WebView
+
+    private val sniffedStreams = Collections.synchronizedList(mutableListOf<String>())
+    private val streamRegex = Regex("""\.(?:m3u8|mpd|mp4|m4v|webm|mov)(?:[?#]|$)|/(?:master|playlist)\.m3u8""", RegexOption.IGNORE_CASE)
+    private val ignoreRegex = Regex("""\.(?:ts|m4s|aac|jpg|jpeg|png|gif|webp|css|js|svg|vtt|srt)(?:[?#]|$)|ad|ads|doubleclick|googlesyndication|goatanalytics|blank\.mp4""", RegexOption.IGNORE_CASE)
 
     private val detectorJs = """
         (function(){
@@ -43,7 +50,7 @@ class MainActivity : AppCompatActivity() {
           var found = [];
           var advert = /(?:ad|ads|doubleclick|googlesyndication|goatanalytics|blank\.mp4)/i;
           Array.from(document.querySelectorAll('video, video source')).forEach(function(el){
-            var u = el.currentSrc || el.src || el.getAttribute('data-src') || '';
+            var u = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('datasrc') || '';
             if (/^https?:/.test(u) && !advert.test(u)) found.push(u);
           });
           try {
@@ -80,7 +87,19 @@ class MainActivity : AppCompatActivity() {
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
         }
-        webView.webViewClient = WebViewClient()
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val u = request?.url?.toString().orEmpty()
+                if (u.startsWith("http") && streamRegex.containsMatchIn(u) && !ignoreRegex.containsMatchIn(u)) {
+                    synchronized(sniffedStreams) {
+                        if (!sniffedStreams.contains(u)) {
+                            sniffedStreams.add(0, u)
+                        }
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+        }
         webView.webChromeClient = WebChromeClient()
 
         btnDownload.setOnClickListener {
@@ -89,11 +108,12 @@ class MainActivity : AppCompatActivity() {
                 statusText.text = "올바른 HTTP/HTTPS 주소를 입력해 주세요."
                 return@setOnClickListener
             }
-            startDownload(MediaJob(url = url, referer = url))
+            startDownload(MediaJob(url = url))
         }
 
         btnOpenWeb.setOnClickListener {
             val url = extractFirstUrl(urlInput.text.toString()) ?: return@setOnClickListener
+            synchronized(sniffedStreams) { sniffedStreams.clear() }
             webView.visibility = View.VISIBLE
             btnScanWeb.visibility = View.VISIBLE
             webView.loadUrl(url)
@@ -108,16 +128,33 @@ class MainActivity : AppCompatActivity() {
                     val alts = mutableListOf<String>()
                     val arr = obj.optJSONArray("alternatives")
                     if (arr != null) for (i in 0 until arr.length()) alts.add(arr.getString(i))
-                    val targetUrl = obj.getString("url")
+
+                    val pageUrl = webView.url ?: ""
+                    var targetUrl = obj.getString("url")
+                    val sniffedCopy = synchronized(sniffedStreams) { sniffedStreams.toList() }
+                        .sortedByDescending { u ->
+                            when {
+                                u.contains("master", true) || u.contains("playlist", true) -> 3
+                                u.contains(".m3u8", true) -> 2
+                                else -> 1
+                            }
+                        }
+                    if (targetUrl == pageUrl && sniffedCopy.isNotEmpty()) {
+                        targetUrl = sniffedCopy.first()
+                        alts.addAll(sniffedCopy.drop(1))
+                    } else if (sniffedCopy.isNotEmpty()) {
+                        alts.addAll(sniffedCopy)
+                    }
+
                     val cookies = CookieManager.getInstance().getCookie(targetUrl)
-                        ?: CookieManager.getInstance().getCookie(webView.url) ?: ""
+                        ?: CookieManager.getInstance().getCookie(pageUrl) ?: ""
                     startDownload(
                         MediaJob(
                             url = targetUrl,
-                            referer = obj.optString("referer", webView.url ?: ""),
+                            referer = obj.optString("referer", pageUrl),
                             userAgent = obj.optString("userAgent", webView.settings.userAgentString),
                             cookie = cookies,
-                            alternatives = alts,
+                            alternatives = alts.distinct().filter { it != targetUrl }.take(4),
                             resolver = obj.optString("resolver").takeIf { it.isNotBlank() && it != "null" },
                             title = obj.optString("title", "")
                         )

@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.net.URI
 
 object VideoDownloader {
 
@@ -25,7 +26,15 @@ object VideoDownloader {
         }
         MediaResolver.checkManifestDrm(job.url, headers)
 
-        val candidates = (listOf(job.url) + job.alternatives).distinct().take(5)
+        val baseList = mutableListOf(job.url)
+        // SOOP 도메인(.com -> .co.kr) 구버전 yt-dlp 호환 폴백 추가
+        val host = try { URI(job.url).host.orEmpty().lowercase() } catch (_: Exception) { "" }
+        if (host == "sooplive.com" || host.endsWith(".sooplive.com")) {
+            baseList.add(job.url.replaceFirst("sooplive.com", "sooplive.co.kr", ignoreCase = true))
+        }
+        baseList.addAll(job.alternatives)
+        val candidates = baseList.distinct().take(5)
+
         val workRoot = File(context.cacheDir, "ve_downloads/${System.currentTimeMillis()}").apply { mkdirs() }
         var lastError: Exception? = null
         var producedFile: File? = null
@@ -43,7 +52,7 @@ object VideoDownloader {
                     addOption("-S", "res,fps,ext:mp4:m4a,codec:avc:m4a")
                     addOption("--merge-output-format", "mp4")
                     addOption("-o", File(attemptDir, "video.%(ext)s").absolutePath)
-                    if (job.referer.isNotBlank()) addOption("--referer", job.referer)
+                    if (job.referer.isNotBlank() && job.referer != candidate) addOption("--referer", job.referer)
                     if (job.userAgent.isNotBlank()) addOption("--user-agent", job.userAgent)
                     if (job.cookie.isNotBlank()) addOption("--add-header", "Cookie: ${job.cookie}")
                 }
