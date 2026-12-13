@@ -8,7 +8,9 @@ import android.provider.MediaStore
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 
 object VideoDownloader {
 
@@ -27,7 +29,6 @@ object VideoDownloader {
         MediaResolver.checkManifestDrm(job.url, headers)
 
         val baseList = mutableListOf(job.url)
-        // SOOP 도메인(.com -> .co.kr) 구버전 yt-dlp 호환 폴백 추가
         val host = try { URI(job.url).host.orEmpty().lowercase() } catch (_: Exception) { "" }
         if (host == "sooplive.com" || host.endsWith(".sooplive.com")) {
             baseList.add(job.url.replaceFirst("sooplive.com", "sooplive.co.kr", ignoreCase = true))
@@ -72,6 +73,12 @@ object VideoDownloader {
                 if (msg.contains("DRM", ignoreCase = true) || msg.contains("Widevine", ignoreCase = true)) {
                     throw DrmProtectedException("DRM으로 보호된 영상은 다운로드를 지원하지 않습니다.")
                 }
+                // 직접 MP4/WebM 파일에서 yt-dlp가 실패하면 HttpURLConnection 직접 다운로드로 폴백
+                val directFile = tryDirectDownload(candidate, attemptDir, job, onStatus)
+                if (directFile != null) {
+                    producedFile = directFile
+                    break
+                }
                 lastError = e
                 if (index == candidates.lastIndex) throw e
                 onStatus("대체 소스 재시도 중 (${index + 2}/${candidates.size})…", 8)
@@ -85,6 +92,54 @@ object VideoDownloader {
         workRoot.deleteRecursively()
         onStatus("저장 완료: $displayName", 100)
         return displayName
+    }
+
+    private fun tryDirectDownload(
+        url: String,
+        attemptDir: File,
+        job: MediaJob,
+        onStatus: (String, Int) -> Unit
+    ): File? {
+        val extMatch = Regex("""\.(mp4|m4v|webm|mov)(?:[?#]|$)""", RegexOption.IGNORE_CASE).find(url) ?: return null
+        val ext = extMatch.groupValues[1].lowercase()
+        val dest = File(attemptDir, "video.$ext")
+        return try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                if (job.referer.isNotBlank() && job.referer != url) setRequestProperty("Referer", job.referer)
+                if (job.userAgent.isNotBlank()) setRequestProperty("User-Agent", job.userAgent)
+                if (job.cookie.isNotBlank()) setRequestProperty("Cookie", job.cookie)
+            }
+            try {
+                if (conn.responseCode !in 200..299) return null
+                val ct = conn.contentType.orEmpty().lowercase()
+                if (ct.contains("text/html")) return null
+                val total = conn.contentLengthLong
+                var written = 0L
+                conn.inputStream.use { input ->
+                    dest.outputStream().use { out ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            written += n
+                            if (total > 0) {
+                                val pct = ((written * 95) / total).toInt().coerceIn(0, 95)
+                                onStatus("직접 다운로드 ${pct}%", pct)
+                            }
+                        }
+                    }
+                }
+                if (dest.exists() && dest.length() > 0) dest else null
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun sanitizeName(raw: String): String =

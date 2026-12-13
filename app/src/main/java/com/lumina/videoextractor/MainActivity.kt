@@ -39,32 +39,63 @@ class MainActivity : AppCompatActivity() {
     private val detectorJs = """
         (function(){
           var pageURL = location.href, host = location.hostname.toLowerCase();
-          var res = { url: pageURL, referer: pageURL, userAgent: navigator.userAgent, title: document.title || '', alternatives: [], resolver: null };
-          if (/(?:^|\.)(youtube\.com|youtu\.be|x\.com|twitter\.com)$/.test(host)) return JSON.stringify(res);
-          var iframes = Array.from(document.querySelectorAll('iframe[src]'));
+          var res = { url: pageURL, referer: pageURL, userAgent: navigator.userAgent, title: document.title || '', alternatives: [], resolver: null, detected: false };
+          if (/(?:^|\.)(youtube\.com|youtu\.be|x\.com|twitter\.com)$/.test(host)) { res.detected = true; return JSON.stringify(res); }
+          var advert = /(?:ad|ads|doubleclick|googlesyndication|goatanalytics|blank\.mp4)/i;
+          var cleanUrl = function(raw) {
+            if (!raw || typeof raw !== 'string') return '';
+            var s = raw.trim().replace(/\\\//g, '/');
+            if (!s || /^(?:blob:|data:|javascript:|#)/i.test(s)) return '';
+            try {
+              var u = new URL(s, pageURL).href;
+              if (!/^https?:/.test(u) || advert.test(u)) return '';
+              return u;
+            } catch(e) { return ''; }
+          };
+          var iframes = Array.from(document.querySelectorAll('iframe'));
           for (var i = 0; i < iframes.length; i++) {
-            var s = iframes[i].src || '';
-            if (/^https:\/\/recordplay\.biz\/e\/[a-z0-9_-]+/i.test(s)) { res.url = s; res.resolver = 'recordplay-v1'; return JSON.stringify(res); }
-            if (/^https:\/\/xiaoca\.top\/one\/onet\.php/i.test(s)) { res.url = s; res.resolver = 'phpsite-v1'; return JSON.stringify(res); }
+            var s = cleanUrl(iframes[i].getAttribute('src') || iframes[i].getAttribute('data-src') || iframes[i].getAttribute('datasrc'));
+            if (!s) continue;
+            if (/^https:\/\/recordplay\.biz\/e\/[a-z0-9_-]+/i.test(s)) { res.url = s; res.resolver = 'recordplay-v1'; res.detected = true; return JSON.stringify(res); }
+            if (/^https:\/\/xiaoca\.top\/one\/onet\.php/i.test(s)) { res.url = s; res.resolver = 'phpsite-v1'; res.detected = true; return JSON.stringify(res); }
+            if (/^https?:\/\/(?:[^\/]+\.)?(?:youtube\.com|youtu\.be|sooplive\.co\.kr|sooplive\.com|afreecatv\.com|chzzk\.naver\.com|streamable\.com|vimeo\.com|dailymotion\.com)\//i.test(s)) {
+              res.url = s; res.detected = true; return JSON.stringify(res);
+            }
           }
           var found = [];
-          var advert = /(?:ad|ads|doubleclick|googlesyndication|goatanalytics|blank\.mp4)/i;
-          Array.from(document.querySelectorAll('video, video source')).forEach(function(el){
-            var u = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('datasrc') || '';
-            if (/^https?:/.test(u) && !advert.test(u)) found.push(u);
+          var attrs = ['src', 'data-src', 'datasrc', 'data-original', 'data-url', 'data-video-url', 'data-mp4'];
+          Array.from(document.querySelectorAll('video, video source, source')).forEach(function(el){
+            if (el.tagName === 'SOURCE' && /^audio\//i.test(el.type || '')) return;
+            var u = cleanUrl(el.currentSrc);
+            if (u) found.push(u);
+            for (var k = 0; k < attrs.length; k++) {
+              var au = cleanUrl(el.getAttribute(attrs[k]));
+              if (au && !/\.(?:jpg|jpeg|png|gif|webp|svg|vtt|srt|mp3|aac)(?:[?#]|$)/i.test(au)) found.push(au);
+            }
           });
           try {
             performance.getEntriesByType('resource').forEach(function(r){
-              if (/^https?:/.test(r.name) && /\.(m3u8|mpd|mp4)(?:[?#]|$)|playlist\.html/i.test(r.name) && !advert.test(r.name)) found.push(r.name);
+              var ru = cleanUrl(r.name);
+              if (ru && (/\.(m3u8|mpd|mp4|webm|m4v)(?:[?#]|$)|playlist\.html/i.test(ru))) found.push(ru);
             });
           } catch(e){}
+          if (!found.length) {
+            try {
+              var html = (document.documentElement.innerHTML || '').replace(/\\\//g, '/');
+              var matches = html.match(/(?:https?:)?\/\/[^\s"'<>\\]+\.(?:m3u8|mpd|mp4|m4v|webm)(?:\?[^\s"'<>\\]*)?/gi) || [];
+              for (var j = 0; j < matches.length && found.length < 8; j++) {
+                var mu = cleanUrl(matches[j]);
+                if (mu) found.push(mu);
+              }
+            } catch(e){}
+          }
           found = Array.from(new Set(found));
           found.sort(function(a,b){
-            var wa = /master|playlist/i.test(a) ? 2 : (/\.m3u8/i.test(a) ? 1 : 0);
-            var wb = /master|playlist/i.test(b) ? 2 : (/\.m3u8/i.test(b) ? 1 : 0);
+            var wa = /master|playlist/i.test(a) ? 3 : (/\.m3u8/i.test(a) ? 2 : (/\.mp4/i.test(a) ? 1 : 0));
+            var wb = /master|playlist/i.test(b) ? 3 : (/\.m3u8/i.test(b) ? 2 : (/\.mp4/i.test(b) ? 1 : 0));
             return wb - wa;
           });
-          if (found.length) { res.url = found[0]; res.alternatives = found.slice(1, 5); }
+          if (found.length) { res.url = found[0]; res.alternatives = found.slice(1, 5); res.detected = true; }
           return JSON.stringify(res);
         })();
     """.trimIndent()
@@ -131,6 +162,7 @@ class MainActivity : AppCompatActivity() {
 
                     val pageUrl = webView.url ?: ""
                     var targetUrl = obj.getString("url")
+                    var detected = obj.optBoolean("detected", false)
                     val sniffedCopy = synchronized(sniffedStreams) { sniffedStreams.toList() }
                         .sortedByDescending { u ->
                             when {
@@ -139,11 +171,17 @@ class MainActivity : AppCompatActivity() {
                                 else -> 1
                             }
                         }
-                    if (targetUrl == pageUrl && sniffedCopy.isNotEmpty()) {
+                    if (!detected && sniffedCopy.isNotEmpty()) {
                         targetUrl = sniffedCopy.first()
                         alts.addAll(sniffedCopy.drop(1))
+                        detected = true
                     } else if (sniffedCopy.isNotEmpty()) {
                         alts.addAll(sniffedCopy)
+                    }
+
+                    if (!detected) {
+                        statusText.text = "웹뷰에서 영상을 아직 찾지 못했습니다. 아래 화면에서 영상을 한 번 재생한 뒤 다시 눌러보세요."
+                        return@evaluateJavascript
                     }
 
                     val cookies = CookieManager.getInstance().getCookie(targetUrl)
