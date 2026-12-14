@@ -1,6 +1,7 @@
 package com.lumina.videoextractor
 
 import android.util.Base64
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -37,6 +38,10 @@ object MediaResolver {
         """(?:^|\.)(youtube\.com|youtu\.be|sooplive\.co\.kr|sooplive\.com|afreecatv\.com|chzzk\.naver\.com|streamable\.com|vimeo\.com|dailymotion\.com|tiktok\.com|instagram\.com|x\.com|twitter\.com)$""",
         RegexOption.IGNORE_CASE
     )
+    private val chzzkClipRegex = Regex(
+        """^https?://chzzk\.naver\.com/(?:embed/clip|clips)/([A-Za-z0-9_-]+)""",
+        RegexOption.IGNORE_CASE
+    )
     private val adUrlRegex = Regex(
         """doubleclick|googlesyndication|adservice|exoclick|juicyads|trafficjunky|popads|popcash|propellerads|adsterra|/ads?/|/preroll/|/vast|/vpaid""",
         RegexOption.IGNORE_CASE
@@ -63,9 +68,11 @@ object MediaResolver {
         val uri = try { URI(job.url) } catch (_: Exception) { return job }
         val host = (uri.host ?: "").lowercase()
         val path = uri.path ?: ""
+        val chzzkMatch = chzzkClipRegex.find(job.url)
         val kind = job.resolver ?: when {
             host == "recordplay.biz" && Regex("""^/e/[a-zA-Z0-9_-]+/?$""").matches(path) -> "recordplay-v1"
             host == "xiaoca.top" && path == "/one/onet.php" -> "phpsite-v1"
+            chzzkMatch != null -> "chzzk-clip-v1"
             else -> null
         }
         val headers = buildMap {
@@ -76,6 +83,10 @@ object MediaResolver {
             if (job.cookie.isNotBlank()) put("Cookie", job.cookie)
         }
         return when (kind) {
+            "chzzk-clip-v1" -> {
+                val clipId = chzzkMatch?.groupValues?.get(1) ?: return job
+                resolveChzzkClip(clipId, job, headers)
+            }
             "phpsite-v1" -> {
                 val html = httpGetText(job.url, headers)
                 val enc = Regex("""\bvar\s+phpsiteEc2\s*=\s*["']([A-Za-z0-9+/=]+)["']""").find(html)?.groupValues?.get(1)
@@ -115,13 +126,62 @@ object MediaResolver {
     }
 
     /**
-     * 일반 웹페이지 HTML에서 표준 HTML5 <video>, <source>(src/data-src/datasrc/data-original),
-     * og:video, VideoObject JSON-LD, 1단계 <iframe> 내부 영상 및 임베드 플랫폼 주소를 범용 추적한다.
+     * 치지직 클립(/embed/clip/<id> 또는 /clips/<id>)의 play-info API를 조회해
+     * 실제 MP4/HLS 재생 주소를 추출한다. 실패 시 정규 /clips/<id> 주소를 폴백으로 남긴다.
      */
+    private fun resolveChzzkClip(clipId: String, job: MediaJob, headers: Map<String, String>): MediaJob {
+        val canonicalClipUrl = "https://chzzk.naver.com/clips/$clipId"
+        val chzzkHeaders = headers + mapOf(
+            "Referer" to "https://chzzk.naver.com/",
+            "Origin" to "https://chzzk.naver.com"
+        )
+        return try {
+            val (code, _, body) = httpGetHtml("https://api.chzzk.naver.com/service/v1/play-info/clip/$clipId", chzzkHeaders)
+            if (code in 200..299) {
+                val root = JSONObject(body)
+                val content = root.optJSONObject("content") ?: root
+                val clipTitle = content.optString("clipTitle").ifBlank { job.title }
+                val videoId = content.optString("videoId")
+                val inKey = content.optString("inKey")
+                val directUrls = mutableListOf<String>()
+
+                // content 내부에 직접 미디어 URL이 있는 경우
+                val contentStr = content.toString().replace("\\/", "/")
+                Regex("""https?://[^\s"'<>]+\.(?:mp4|m3u8)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+                    .findAll(contentStr)
+                    .forEach { directUrls.add(it.value) }
+
+                // Naver VOD 재생 API (videoId + inKey) 조회
+                if (videoId.isNotBlank() && inKey.isNotBlank()) {
+                    val vodUrl = "https://apis.naver.com/neonplayer/vodplay/v1/playback/$videoId?key=$inKey&sid=2099&env=real&lc=ko_KR&cpl=ko_KR"
+                    val (vCode, _, vBody) = httpGetHtml(vodUrl, chzzkHeaders + ("Accept" to "application/json, text/xml, */*"))
+                    if (vCode in 200..299) {
+                        val unescaped = vBody.replace("\\/", "/")
+                        Regex("""https?://[^\s"'<>]+\.(?:mp4|m3u8)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+                            .findAll(unescaped)
+                            .forEach { directUrls.add(it.value) }
+                    }
+                }
+
+                val sorted = directUrls.distinct().sortedByDescending { scoreCandidate(it) }
+                if (sorted.isNotEmpty()) {
+                    return job.copy(
+                        url = sorted.first(),
+                        referer = "https://chzzk.naver.com/",
+                        alternatives = (sorted.drop(1) + canonicalClipUrl + job.alternatives).distinct().take(4),
+                        title = job.title.ifBlank { clipTitle }
+                    )
+                }
+            }
+            job.copy(url = canonicalClipUrl, referer = "https://chzzk.naver.com/", alternatives = (listOf(job.url) + job.alternatives).distinct())
+        } catch (_: Exception) {
+            job.copy(url = canonicalClipUrl, referer = "https://chzzk.naver.com/", alternatives = (listOf(job.url) + job.alternatives).distinct())
+        }
+    }
+
     private fun extractFromHtmlPage(job: MediaJob, headers: Map<String, String>): MediaJob? {
         return try {
             var (status, contentType, html) = httpGetHtml(job.url, headers)
-            // 403/430 봇 차단 시 모바일(m.) 도메인 1회 보조 시도
             if (status in setOf(403, 430)) {
                 val parsed = URI(job.url)
                 val host = (parsed.host ?: "").lowercase()
@@ -148,7 +208,6 @@ object MediaResolver {
             val candidates = LinkedHashSet<String>()
             collectMediaUrls(html, job.url, candidates)
 
-            // 1단계 iframe 추적 (최대 4개, 유튜브/SOOP/아프리카/치지직/스트리머블 임베드 포함)
             if (candidates.isEmpty()) {
                 val iframeRegex = Regex("""<iframe[^>]+(?:src|data-src|datasrc|data-original)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                 val iframes = iframeRegex.findAll(html)
@@ -161,8 +220,12 @@ object MediaResolver {
                 for (iframeUrl in iframes) {
                     val ifHost = try { URI(iframeUrl).host.orEmpty().lowercase() } catch (_: Exception) { "" }
                     if (ytdlpNativeHostRegex.containsMatchIn(ifHost)) {
-                        candidates.add(iframeUrl)
-                        break
+                        val resolvedIframe = if (chzzkClipRegex.containsMatchIn(iframeUrl)) {
+                            resolveJustInTime(job.copy(url = iframeUrl, referer = job.url))
+                        } else {
+                            job.copy(url = iframeUrl, referer = job.url)
+                        }
+                        return resolvedIframe.copy(title = job.title.ifBlank { pageTitle })
                     }
                     try {
                         val (st, _, subHtml) = httpGetHtml(iframeUrl, iframeHeaders, maxBytes = 500_000)
@@ -191,7 +254,6 @@ object MediaResolver {
     }
 
     private fun collectMediaUrls(html: String, baseUrl: String, out: MutableSet<String>) {
-        // 1. <video> / <source> (src, data-src, datasrc, data-original, data-video-src, data-mp4)
         val tagRegex = Regex(
             """<(?:video|source)\b[^>]*(?:src|data-src|datasrc|data-original|data-video-src|data-mp4)\s*=\s*["']([^"']+)["']""",
             RegexOption.IGNORE_CASE
@@ -201,7 +263,6 @@ object MediaResolver {
                 if (!adUrlRegex.containsMatchIn(url)) out.add(url)
             }
         }
-        // 2. OpenGraph og:video
         val ogRegex = Regex(
             """<meta[^>]+(?:property|name)\s*=\s*["']og:video(?::url|:secure_url)?["'][^>]+content\s*=\s*["']([^"']+)["']""",
             RegexOption.IGNORE_CASE
@@ -211,7 +272,6 @@ object MediaResolver {
                 if (directMediaRegex.containsMatchIn(url) && !adUrlRegex.containsMatchIn(url)) out.add(url)
             }
         }
-        // 3. VideoObject JSON-LD contentUrl
         val jsonLdRegex = Regex(""""contentUrl"\s*:\s*"([^"]+)"""")
         for (m in jsonLdRegex.findAll(html)) {
             val raw = m.groupValues[1].replace("\\/", "/")
@@ -219,7 +279,6 @@ object MediaResolver {
                 if (directMediaRegex.containsMatchIn(url) && !adUrlRegex.containsMatchIn(url)) out.add(url)
             }
         }
-        // 4. 일반 HTML/JSON 내 직접 미디어 URL(.m3u8, .mp4, .webm, .mpd — JSON 이스케이프 \/ 포함)
         val unescaped = html.replace("\\/", "/")
         val directRegex = Regex(
             """(?:https?:)?//[^\s"'<>\\]+\.(?:m3u8|mpd|mp4|m4v|webm)(?:\?[^\s"'<>\\]*)?""",
